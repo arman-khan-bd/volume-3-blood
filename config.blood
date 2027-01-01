@@ -1,0 +1,264 @@
+namespace volume3
+
+// volume3.ini read/write, byte-compatible with the C++ ConfigStore
+// (cpp/src/core/config.cpp): same sections, keys and clamps, so the
+// Blood build and the C++ build can share one config file.
+
+pub fn default_settings(screen: Rect, dpi_scale: f64) -> Settings {
+    let sc = if dpi_scale > 1.0 { dpi_scale } else { 1.0 }
+    let taskbar_h = (48.0 * sc + 0.5).to_i64()
+    let zone = ScrollZone {
+        id: "zone-1",
+        name: "Windows Taskbar",
+        edge: ScreenEdge.Bottom,
+        rect: align_rect_to_edge(ScreenEdge.Bottom, screen.width, taskbar_h, screen),
+        enabled: true,
+        show_highlight: false,
+        target_kind: TargetKind.Master,
+        step: 2,
+    }
+    Settings { zones: [zone] }
+}
+
+fn bool_ini(b: bool) -> str {
+    if b { "1" } else { "0" }
+}
+
+// C++ ostream float style for our range: 0, 1, 0.3, 0.25 (max 4 decimals).
+pub fn fmt_ini_float(v: f64) -> str {
+    let scaled = (clamp_volume(v) * 10000.0 + 0.5).to_i64()
+    let whole = scaled / 10000
+    let frac = scaled - whole * 10000
+    if frac == 0 {
+        return "$whole"
+    }
+    let digits = "$frac"
+    let padded = if frac < 10 { "000$digits" } else if frac < 100 { "00$digits" } else if frac < 1000 { "0$digits" } else { digits }
+    let trimmed = padded.clone()
+    loop {
+        if trimmed.ends_with("0") {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    "$whole.$trimmed"
+}
+
+pub fn serialize_settings(s: Settings) -> str {
+    let out = "[general]\n"
+    out.push("start_at_login=")
+    out.push(bool_ini(s.start_at_login))
+    out.push("\ndisable_in_fullscreen=")
+    out.push(bool_ini(s.disable_in_fullscreen))
+    out.push("\nallow_fullscreen_video=")
+    out.push(bool_ini(s.allow_fullscreen_video))
+    out.push("\n\n[osd]\n")
+    out.push("enabled=")
+    out.push(bool_ini(s.osd.enabled))
+    out.push("\nduration_ms=${s.osd.duration_ms}")
+    out.push("\nposition=${osd_position_index(s.osd.position)}")
+    out.push("\ntheme=${s.osd.theme}")
+    out.push("\naccent_rgb=${s.osd.accent_rgb}")
+    out.push("\nhide_in_fullscreen=")
+    out.push(bool_ini(s.osd.hide_in_fullscreen))
+    out.push("\nshow_percentage=")
+    out.push(bool_ini(s.osd.show_percentage))
+    out.push("\nshow_target=")
+    out.push(bool_ini(s.osd.show_target))
+    out.push("\n\n[night]\n")
+    out.push("enabled=")
+    out.push(bool_ini(s.night_mode.enabled))
+    out.push("\nstart_hour=${s.night_mode.start_hour}")
+    out.push("\nend_hour=${s.night_mode.end_hour}")
+    out.push("\nmax_volume=")
+    out.push(fmt_ini_float(s.night_mode.max_volume))
+    out.push("\n\n[zones]\ncount=${s.zones.len()}\n")
+    let i: i64 = 0
+    for z in s.zones {
+        out.push("\n[zone.$i]\n")
+        out.push("id=${z.id}\n")
+        out.push("name=${z.name}\n")
+        out.push("edge=${edge_to_string(z.edge)}\n")
+        out.push("x=${z.rect.x}\n")
+        out.push("y=${z.rect.y}\n")
+        out.push("w=${z.rect.width}\n")
+        out.push("h=${z.rect.height}\n")
+        out.push("enabled=")
+        out.push(bool_ini(z.enabled))
+        out.push("\nshow_highlight=")
+        out.push(bool_ini(z.show_highlight))
+        out.push("\ntarget_kind=${target_kind_to_string(z.target_kind)}\n")
+        out.push("target_app=${z.target_app}\n")
+        out.push("step=${z.step}\n")
+        out.push("acceleration=")
+        out.push(bool_ini(z.acceleration))
+        out.push("\ninvert=")
+        out.push(bool_ini(z.invert))
+        out.push("\nmiddle_click_mute=")
+        out.push(bool_ini(z.middle_click_mute))
+        out.push("\nmin_volume=")
+        out.push(fmt_ini_float(z.min_volume))
+        out.push("\nmax_volume=")
+        out.push(fmt_ini_float(z.max_volume))
+        out.push("\nsoft_start_limit=")
+        out.push(fmt_ini_float(z.soft_start_limit))
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+fn parse_int_safe(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.trim()) ?? fallback
+}
+
+fn parse_float_safe(s: str, fallback: f64) -> f64 {
+    std.num.parse_f64(s.trim()) ?? fallback
+}
+
+fn parse_bool_safe(s: str, fallback: bool) -> bool {
+    let v = s.trim()
+    if v == "1" || v == "true" || v == "True" {
+        return true
+    }
+    if v == "0" || v == "false" || v == "False" {
+        return false
+    }
+    fallback
+}
+
+pub fn parse_settings(data: str, screen: Rect, dpi_scale: f64) -> Settings {
+    let s = Settings {}
+    let zones: Vec<ScrollZone> = []
+    let section = ""
+    let current_zone: i64 = -1
+    for raw_line in data.lines() {
+        let line = raw_line.trim().clone()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..line.len() - 1].clone()
+            if section.starts_with("zone.") {
+                let idx = parse_int_safe(section[5..section.len()], -1)
+                if idx >= 0 && idx < 64 {
+                    loop {
+                        if zones.len().to_i64() > idx {
+                            break
+                        }
+                        zones.push(ScrollZone {})
+                    }
+                    current_zone = idx
+                } else {
+                    current_zone = -1
+                }
+            } else {
+                current_zone = -1
+            }
+            continue
+        }
+        let eq = line.find("=") ?? 0
+        if eq == 0 && !line.starts_with("=") {
+            continue
+        }
+        let key = line[0..eq].trim().clone()
+        let val = line[eq + 1..line.len()].trim().clone()
+        if section == "general" {
+            if key == "start_at_login" {
+                s.start_at_login = parse_bool_safe(val, s.start_at_login)
+            } else if key == "disable_in_fullscreen" {
+                s.disable_in_fullscreen = parse_bool_safe(val, s.disable_in_fullscreen)
+            } else if key == "allow_fullscreen_video" {
+                s.allow_fullscreen_video = parse_bool_safe(val, s.allow_fullscreen_video)
+            }
+        } else if section == "osd" {
+            if key == "enabled" {
+                s.osd.enabled = parse_bool_safe(val, s.osd.enabled)
+            } else if key == "duration_ms" {
+                s.osd.duration_ms = clamp_i64(parse_int_safe(val, 1200), 300, 6000)
+            } else if key == "position" {
+                s.osd.position = osd_position_from_index(parse_int_safe(val, 0))
+            } else if key == "theme" {
+                s.osd.theme = clamp_i64(parse_int_safe(val, 0), 0, osd_theme_count() - 1)
+            } else if key == "accent_rgb" {
+                s.osd.accent_rgb = std.num.parse_u64(val) ?? s.osd.accent_rgb
+            } else if key == "hide_in_fullscreen" {
+                s.osd.hide_in_fullscreen = parse_bool_safe(val, true)
+            } else if key == "show_percentage" {
+                s.osd.show_percentage = parse_bool_safe(val, true)
+            } else if key == "show_target" {
+                s.osd.show_target = parse_bool_safe(val, true)
+            }
+        } else if section == "night" {
+            if key == "enabled" {
+                s.night_mode.enabled = parse_bool_safe(val, false)
+            } else if key == "start_hour" {
+                s.night_mode.start_hour = clamp_i64(parse_int_safe(val, 22), 0, 23)
+            } else if key == "end_hour" {
+                s.night_mode.end_hour = clamp_i64(parse_int_safe(val, 7), 0, 23)
+            } else if key == "max_volume" {
+                s.night_mode.max_volume = clamp_volume(parse_float_safe(val, 0.30))
+            }
+        } else if current_zone >= 0 {
+            let z = zones.get_cloned(current_zone.to_u64()) ?? ScrollZone {}
+            if key == "id" {
+                z.id = val.clone()
+            } else if key == "name" {
+                z.name = val.clone()
+            } else if key == "edge" {
+                z.edge = edge_from_string(val)
+            } else if key == "x" {
+                z.rect.x = parse_int_safe(val, z.rect.x)
+            } else if key == "y" {
+                z.rect.y = parse_int_safe(val, z.rect.y)
+            } else if key == "w" {
+                let w = parse_int_safe(val, z.rect.width)
+                z.rect.width = if w > 16 { w } else { 16 }
+            } else if key == "h" {
+                let h = parse_int_safe(val, z.rect.height)
+                z.rect.height = if h > 16 { h } else { 16 }
+            } else if key == "enabled" {
+                z.enabled = parse_bool_safe(val, true)
+            } else if key == "show_highlight" {
+                z.show_highlight = parse_bool_safe(val, false)
+            } else if key == "target_kind" {
+                z.target_kind = target_kind_from_string(val)
+            } else if key == "target_app" {
+                z.target_app = val.clone()
+            } else if key == "step" {
+                z.step = clamp_i64(parse_int_safe(val, 2), 1, 25)
+            } else if key == "acceleration" {
+                z.acceleration = parse_bool_safe(val, false)
+            } else if key == "invert" {
+                z.invert = parse_bool_safe(val, false)
+            } else if key == "middle_click_mute" {
+                z.middle_click_mute = parse_bool_safe(val, false)
+            } else if key == "min_volume" {
+                z.min_volume = clamp_volume(parse_float_safe(val, 0.0))
+            } else if key == "max_volume" {
+                z.max_volume = clamp_volume(parse_float_safe(val, 1.0))
+            } else if key == "soft_start_limit" {
+                let v = parse_float_safe(val, 0.0)
+                z.soft_start_limit = if v < 0.0 { 0.0 } else if v > 0.5 { 0.5 } else { v }
+            }
+            let _old = zones.replace(current_zone.to_u64(), move z) ?? ScrollZone {}
+        }
+    }
+    if zones.is_empty() {
+        return default_settings(screen, dpi_scale)
+    }
+    let fixed: Vec<ScrollZone> = []
+    for z in move zones {
+        if z.id.is_empty() {
+            z.id = "zone-1"
+        }
+        if z.name.is_empty() {
+            z.name = "Scroll Area"
+        }
+        z.rect = align_rect_to_edge(z.edge, z.rect.width, z.rect.height, screen)
+        fixed.push(move z)
+    }
+    s.zones = move fixed
+    s
+}

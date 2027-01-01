@@ -1,0 +1,145 @@
+namespace volume3
+
+// Mirrors cpp/tests/test_core.cpp, plus the hook guards and OSD rules.
+
+fn near(a: f64, b: f64) -> bool {
+    let d = a - b
+    d < 0.001 && d > -0.001
+}
+
+test "rect alignment all edges" {
+    let scr = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let b = align_rect_to_edge(ScreenEdge.Bottom, 1920, 48, scr)
+    assert b.x == 0 && b.y == 1032 && b.width == 1920 && b.height == 48
+    let b_half = align_rect_to_edge(ScreenEdge.Bottom, 960, 60, scr)
+    assert b_half.x == 480 && b_half.y == 1020
+    let t = align_rect_to_edge(ScreenEdge.Top, 1000, 36, scr)
+    assert t.x == 460 && t.y == 0
+    let l = align_rect_to_edge(ScreenEdge.Left, 40, 1080, scr)
+    assert l.x == 0 && l.y == 0 && l.width == 40 && l.height == 1080
+    let r = align_rect_to_edge(ScreenEdge.Right, 40, 540, scr)
+    assert r.x == 1880 && r.y == 270 && r.width == 40 && r.height == 540
+}
+
+test "hit testing skips disabled zones" {
+    let scr = Rect { x: 0, y: 0, width: 1366, height: 768 }
+    let z1 = ScrollZone { id: "tb", enabled: true, rect: align_rect_to_edge(ScreenEdge.Bottom, 1366, 48, scr) }
+    let z2 = ScrollZone { id: "top_disabled", enabled: false, rect: align_rect_to_edge(ScreenEdge.Top, 1366, 36, scr) }
+    let zones: Vec<ScrollZone> = [z1, z2]
+    assert hit_test(zones.clone(), 600, 740) == 0
+    assert hit_test(zones.clone(), 600, 500) == -1
+    assert hit_test(zones, 600, 10) == -1
+}
+
+test "volume math and limits" {
+    assert near(calculate_step_volume(0.50, 4, true, false, 1.0), 0.54)
+    assert near(calculate_step_volume(0.50, 5, true, true, 1.0), 0.45)
+    assert near(apply_volume_limits(0.90, 0.50, 0.10, 0.85, 0.08, 0.0), 0.58)
+    assert near(apply_volume_limits(0.60, 0.55, 0.0, 1.0, 0.0, 0.30), 0.30)
+    assert near(calculate_accel_multiplier(20, true), 2.5)
+    assert near(calculate_accel_multiplier(50, true), 1.75)
+    assert near(calculate_accel_multiplier(500, true), 1.0)
+    assert near(calculate_accel_multiplier(20, false), 1.0)
+}
+
+test "night wraparound" {
+    let np = TimeProfile { enabled: true, start_hour: 22, end_hour: 7 }
+    assert np.is_active_at_hour(22)
+    assert np.is_active_at_hour(2)
+    assert np.is_active_at_hour(6)
+    assert !np.is_active_at_hour(7)
+    assert !np.is_active_at_hour(14)
+}
+
+test "config roundtrip matches C++ ini" {
+    let scr = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let orig = default_settings(scr, 1.25)
+    orig.osd.theme = 1
+    orig.osd.position = OsdPosition.NearCursor
+    orig.osd.accent_rgb = 0x10B981
+    orig.night_mode.enabled = true
+    orig.night_mode.max_volume = 0.25
+    let zone = orig.zones.get_cloned(0) ?? ScrollZone {}
+    zone.edge = ScreenEdge.Left
+    zone.rect = align_rect_to_edge(ScreenEdge.Left, 44, 600, scr)
+    zone.target_kind = TargetKind.App
+    zone.target_app = "Chrome"
+    let _old = orig.zones.replace(0, move zone) ?? ScrollZone {}
+    let raw = serialize_settings(orig)
+    assert raw.contains("[general]")
+    assert raw.contains("accent_rgb=1096065")
+    assert raw.contains("target_app=Chrome")
+    let parsed = parse_settings(raw, scr, 1.25)
+    assert parsed.osd.theme == 1
+    assert parsed.osd.position == OsdPosition.NearCursor
+    assert parsed.osd.accent_rgb == 0x10B981
+    assert parsed.night_mode.enabled
+    assert near(parsed.night_mode.max_volume, 0.25)
+    assert parsed.zones.len() == 1
+    let pz = parsed.zones.get_cloned(0) ?? ScrollZone {}
+    assert pz.edge == ScreenEdge.Left
+    assert pz.rect.width == 44 && pz.rect.height == 600
+    assert pz.target_kind == TargetKind.App
+    assert pz.target_app == "Chrome"
+    parsed.osd.theme = 9
+    assert parse_settings(serialize_settings(parsed), scr, 1.0).osd.theme == 9
+    assert osd_theme_count() == 24
+    assert osd_theme_name(23) == "8-Bit Pixel Meter"
+}
+
+test "wheel guards: panic and fullscreen" {
+    let scr = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let s = default_settings(scr, 1.0)
+    let ok = on_wheel(s.clone(), 960, 1060, true, 0.50, 14, 500, false, false, false)
+    assert ok.outcome == ScrollOutcome.Changed
+    assert near(ok.volume, 0.52)
+    assert ok.label == "Master Volume"
+    assert on_wheel(s.clone(), 960, 1060, true, 0.50, 14, 500, true, false, false).outcome == ScrollOutcome.PanicStopped
+    assert on_wheel(s.clone(), 960, 1060, true, 0.50, 14, 500, false, true, false).outcome == ScrollOutcome.FullscreenGuard
+    assert on_wheel(s, 960, 500, true, 0.50, 14, 500, false, false, false).outcome == ScrollOutcome.NoZone
+}
+
+test "night cap applies through on_wheel" {
+    let scr = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let s = default_settings(scr, 1.0)
+    s.night_mode.enabled = true
+    s.night_mode.max_volume = 0.30
+    let r = on_wheel(s, 960, 1060, true, 0.29, 23, 500, false, false, false)
+    assert near(r.volume, 0.30)
+}
+
+test "osd size accent placement" {
+    assert theme_base_size(2).width == 84 && theme_base_size(2).height == 240
+    assert theme_base_size(9).width == 148
+    let muted = OsdParams { muted: true }
+    assert effective_accent_rgb(muted) == 0xEF4444
+    assert accent_hex(0x38BDF8) == "#38BDF8"
+    let scr = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let cfg = OsdConfig {}
+    let placed = osd_placement(cfg, scr, 0, 0, 1.0)
+    assert placed.x == 800 && placed.y == 28 && placed.width == 320 && placed.height == 96
+    let hidden = OsdParams { config: OsdConfig { enabled: false } }
+    assert !osd_should_show(hidden, false)
+    let forced = OsdParams { config: OsdConfig { enabled: false }, force_show: true }
+    assert osd_should_show(forced, true)
+    assert render_osd_text(OsdParams { volume: 0.5 }).contains("50%")
+}
+
+test "fullscreen video still changes volume, games stay guarded" {
+    let scr = Rect { x: 0, y: 0, width: 1920, height: 1080 }
+    let s = default_settings(scr, 1.0)
+    assert s.allow_fullscreen_video
+    let yt = on_wheel(s, 960, 1060, true, 0.50, 14, 500, false, true, true)
+    assert yt.outcome == ScrollOutcome.Changed
+    assert near(yt.volume, 0.52)
+    let game = on_wheel(s, 960, 1060, true, 0.50, 14, 500, false, true, false)
+    assert game.outcome == ScrollOutcome.FullscreenGuard
+    assert is_video_foreground("chrome.exe", "lofi beats - YouTube")
+    assert is_video_foreground("msedge.exe", "Watch - Netflix")
+    assert is_video_foreground("vlc.exe", "movie.mkv - VLC media player")
+    assert is_video_foreground("PotPlayerMini64.exe", "video.mp4")
+    assert !is_video_foreground("chrome.exe", "GitHub - Google Chrome")
+    assert !is_video_foreground("cs2.exe", "Counter-Strike 2")
+    let parsed = parse_settings(serialize_settings(s), scr, 1.0)
+    assert parsed.allow_fullscreen_video
+}

@@ -1,0 +1,402 @@
+namespace volume3
+
+// Volume 3 core, ported 1:1 from cpp/src/core/types.hpp of
+// github.com/arman-khan-bd/volume-3 (MIT). Pure Blood: no OS calls here,
+// so every rule below is unit-testable on any platform.
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64 = 100
+    pub height: i64 = 40
+}
+
+pub fn Rect.contains(r: Rect, px: i64, py: i64) -> bool {
+    px >= r.x && px < r.x + r.width && py >= r.y && py < r.y + r.height
+}
+
+@derive(Copy, Eq)
+pub enum ScreenEdge {
+    Bottom
+    Top
+    Left
+    Right
+}
+
+@derive(Copy, Eq)
+pub enum TargetKind {
+    Master
+    Mic
+    App
+    AppUnderCursor
+}
+
+@derive(Copy, Eq)
+pub enum OsdPosition {
+    TopCenter
+    TopLeft
+    TopRight
+    BottomCenter
+    BottomLeft
+    BottomRight
+    Center
+    NearCursor
+}
+
+pub fn osd_position_from_index(i: i64) -> OsdPosition {
+    match clamp_i64(i, 0, 7) {
+        1 => OsdPosition.TopLeft
+        2 => OsdPosition.TopRight
+        3 => OsdPosition.BottomCenter
+        4 => OsdPosition.BottomLeft
+        5 => OsdPosition.BottomRight
+        6 => OsdPosition.Center
+        7 => OsdPosition.NearCursor
+        _ => OsdPosition.TopCenter
+    }
+}
+
+pub fn osd_position_index(p: OsdPosition) -> i64 {
+    match p {
+        OsdPosition.TopCenter => 0
+        OsdPosition.TopLeft => 1
+        OsdPosition.TopRight => 2
+        OsdPosition.BottomCenter => 3
+        OsdPosition.BottomLeft => 4
+        OsdPosition.BottomRight => 5
+        OsdPosition.Center => 6
+        OsdPosition.NearCursor => 7
+    }
+}
+
+pub fn osd_position_name(p: OsdPosition) -> str {
+    match p {
+        OsdPosition.TopCenter => "Top Center"
+        OsdPosition.TopLeft => "Top Left"
+        OsdPosition.TopRight => "Top Right"
+        OsdPosition.BottomCenter => "Bottom Center"
+        OsdPosition.BottomLeft => "Bottom Left"
+        OsdPosition.BottomRight => "Bottom Right"
+        OsdPosition.Center => "Center"
+        OsdPosition.NearCursor => "Near Cursor"
+    }
+}
+
+// The 24 OSD themes, same order as OsdTheme in the C++ app, so a saved
+// theme index means the same theme in both apps.
+pub fn osd_theme_count() -> i64 {
+    24
+}
+
+pub fn osd_theme_name(index: i64) -> str {
+    match clamp_i64(index, 0, 23) {
+        1 => "Volume2 Classic Bar"
+        2 => "Volume2 Vertical Tower"
+        3 => "Windows 11 Flyout"
+        4 => "Windows 10 Metro"
+        5 => "Minimal Compact Pill"
+        6 => "Neon Cyan HUD"
+        7 => "Glass Blue"
+        8 => "Amber Studio LED"
+        9 => "Web3 Cyber Orb"
+        10 => "Aurora Mesh Glass"
+        11 => "Spectrum Equalizer"
+        12 => "Dynamic Island Pill"
+        13 => "Cyberpunk Terminal"
+        14 => "Dot Matrix Mono"
+        15 => "Plasma Wave HUD"
+        16 => "Cyber Radar Dial"
+        17 => "Synthwave Sunset"
+        18 => "Floating Mini Arc"
+        19 => "Holo Prism Bar"
+        20 => "Matrix Rain HUD"
+        21 => "Frosted Light Glass"
+        22 => "Stealth Carbon Blade"
+        23 => "8-Bit Pixel Meter"
+        _ => "Modern Dark Fluent"
+    }
+}
+
+pub struct ScrollZone {
+    pub id: str = "taskbar-bottom"
+    pub name: str = "Windows Taskbar"
+    pub edge: ScreenEdge = ScreenEdge.Bottom
+    pub rect: Rect = Rect { x: 0, y: 1032, width: 1920, height: 48 }
+    pub enabled: bool = true
+    pub show_highlight: bool = false
+    pub target_kind: TargetKind = TargetKind.Master
+    pub target_app: str = ""
+    pub step: i64 = 2
+    pub acceleration: bool = false
+    pub invert: bool = false
+    pub middle_click_mute: bool = false
+    pub min_volume: f64 = 0.0
+    pub max_volume: f64 = 1.0
+    pub soft_start_limit: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct OsdConfig {
+    pub enabled: bool = true
+    pub duration_ms: i64 = 1200
+    pub position: OsdPosition = OsdPosition.TopCenter
+    pub theme: i64 = 0
+    pub accent_rgb: u64 = 0x38BDF8
+    pub hide_in_fullscreen: bool = true
+    pub show_percentage: bool = true
+    pub show_target: bool = true
+}
+
+@derive(Copy)
+pub struct TimeProfile {
+    pub enabled: bool = false
+    pub start_hour: i64 = 22
+    pub end_hour: i64 = 7
+    pub max_volume: f64 = 0.30
+}
+
+pub fn TimeProfile.is_active_at_hour(t: TimeProfile, hour: i64) -> bool {
+    if !t.enabled {
+        return false
+    }
+    if t.start_hour == t.end_hour {
+        return true
+    }
+    if t.start_hour < t.end_hour {
+        return hour >= t.start_hour && hour < t.end_hour
+    }
+    hour >= t.start_hour || hour < t.end_hour
+}
+
+pub struct Settings {
+    pub start_at_login: bool = true
+    pub disable_in_fullscreen: bool = true
+    pub allow_fullscreen_video: bool = true
+    pub osd: OsdConfig = OsdConfig {}
+    pub night_mode: TimeProfile = TimeProfile {}
+    pub zones: Vec<ScrollZone> = []
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+pub fn clamp_volume(v: f64) -> f64 {
+    if v < 0.0 {
+        return 0.0
+    }
+    if v > 1.0 {
+        return 1.0
+    }
+    v
+}
+
+pub fn align_rect_to_edge(edge: ScreenEdge, desired_w: i64, desired_h: i64, screen: Rect) -> Rect {
+    let sw = if screen.width > 320 { screen.width } else { 320 }
+    let sh = if screen.height > 240 { screen.height } else { 240 }
+    let w = clamp_i64(desired_w, 16, sw)
+    let h = clamp_i64(desired_h, 16, sh)
+    match edge {
+        ScreenEdge.Bottom => Rect { x: screen.x + (sw - w) / 2, y: screen.y + sh - h, width: w, height: h }
+        ScreenEdge.Top => Rect { x: screen.x + (sw - w) / 2, y: screen.y, width: w, height: h }
+        ScreenEdge.Left => Rect { x: screen.x, y: screen.y + (sh - h) / 2, width: w, height: h }
+        ScreenEdge.Right => Rect { x: screen.x + sw - w, y: screen.y + (sh - h) / 2, width: w, height: h }
+    }
+}
+
+// Index of the first enabled zone under the cursor, or -1 (C++ hit_test).
+pub fn hit_test(zones: Vec<ScrollZone>, px: i64, py: i64) -> i64 {
+    let i: i64 = 0
+    for z in zones {
+        if z.enabled && z.rect.contains(px, py) {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn calculate_step_volume(current: f64, step_pct: i64, wheel_up: bool, invert: bool, accel: f64) -> f64 {
+    let raise = if invert { !wheel_up } else { wheel_up }
+    let delta = clamp_i64(step_pct, 1, 25).to_f64() / 100.0 * accel
+    if raise {
+        clamp_volume(current + delta)
+    } else {
+        clamp_volume(current - delta)
+    }
+}
+
+pub fn apply_volume_limits(target: f64, current: f64, min_vol: f64, max_vol: f64, soft_start: f64, night_cap: f64) -> f64 {
+    let v = clamp_volume(target)
+    if soft_start > 0.001 {
+        let diff = v - current
+        if diff > soft_start {
+            v = current + soft_start
+        } else if diff < 0.0 - soft_start {
+            v = current - soft_start
+        }
+    }
+    let lo = clamp_volume(min_vol)
+    let hi = clamp_volume(max_vol)
+    if night_cap > 0.0 && night_cap < hi {
+        hi = night_cap
+    }
+    if lo > hi {
+        return hi
+    }
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+pub fn calculate_accel_multiplier(delta_ms: u64, enabled: bool) -> f64 {
+    if !enabled {
+        return 1.0
+    }
+    if delta_ms <= 28 {
+        return 2.5
+    }
+    if delta_ms <= 65 {
+        return 1.75
+    }
+    1.0
+}
+
+pub fn edge_to_string(e: ScreenEdge) -> str {
+    match e {
+        ScreenEdge.Bottom => "bottom"
+        ScreenEdge.Top => "top"
+        ScreenEdge.Left => "left"
+        ScreenEdge.Right => "right"
+    }
+}
+
+pub fn edge_from_string(s: str) -> ScreenEdge {
+    if s == "top" {
+        return ScreenEdge.Top
+    }
+    if s == "left" {
+        return ScreenEdge.Left
+    }
+    if s == "right" {
+        return ScreenEdge.Right
+    }
+    ScreenEdge.Bottom
+}
+
+pub fn target_kind_to_string(k: TargetKind) -> str {
+    match k {
+        TargetKind.Master => "master"
+        TargetKind.Mic => "mic"
+        TargetKind.App => "app"
+        TargetKind.AppUnderCursor => "app_under_cursor"
+    }
+}
+
+pub fn target_kind_from_string(s: str) -> TargetKind {
+    if s == "mic" {
+        return TargetKind.Mic
+    }
+    if s == "app" {
+        return TargetKind.App
+    }
+    if s == "app_under_cursor" {
+        return TargetKind.AppUnderCursor
+    }
+    TargetKind.Master
+}
+
+pub fn target_label(zone: ScrollZone) -> str {
+    match zone.target_kind {
+        TargetKind.Master => "Master Volume"
+        TargetKind.Mic => "Microphone"
+        TargetKind.App => if zone.target_app.is_empty() { "App Volume" } else { zone.target_app.clone() }
+        TargetKind.AppUnderCursor => "App Under Cursor"
+    }
+}
+
+// One wheel event, decided exactly like the C++ mouse hook: guards first
+// (panic / fullscreen), then hit-test, step, soft-start, zone + night caps.
+@derive(Copy, Eq, Show)
+pub enum ScrollOutcome {
+    Changed
+    NoZone
+    PanicStopped
+    FullscreenGuard
+}
+
+pub struct ScrollResult {
+    pub outcome: ScrollOutcome = ScrollOutcome.NoZone
+    pub zone_index: i64 = -1
+    pub volume: f64 = 0.0
+    pub label: str = ""
+}
+
+pub fn on_wheel(settings: Settings, px: i64, py: i64, wheel_up: bool, current: f64, hour: i64, delta_ms: u64, panic: bool, fullscreen: bool, fullscreen_video: bool) -> ScrollResult {
+    if panic {
+        return ScrollResult { outcome: ScrollOutcome.PanicStopped, volume: current }
+    }
+    if fullscreen && settings.disable_in_fullscreen && !(settings.allow_fullscreen_video && fullscreen_video) {
+        return ScrollResult { outcome: ScrollOutcome.FullscreenGuard, volume: current }
+    }
+    let idx = hit_test(settings.zones.clone(), px, py)
+    if idx < 0 {
+        return ScrollResult { outcome: ScrollOutcome.NoZone, volume: current }
+    }
+    let zone = settings.zones.get_cloned(idx.to_u64()) ?? ScrollZone {}
+    let accel = calculate_accel_multiplier(delta_ms, zone.acceleration)
+    let stepped = calculate_step_volume(current, zone.step, wheel_up, zone.invert, accel)
+    let night_cap = if settings.night_mode.is_active_at_hour(hour) { settings.night_mode.max_volume } else { 0.0 }
+    let v = apply_volume_limits(stepped, current, zone.min_volume, zone.max_volume, zone.soft_start_limit, night_cap)
+    ScrollResult { outcome: ScrollOutcome.Changed, zone_index: idx, volume: v, label: target_label(zone) }
+}
+
+pub fn volume_percent(v: f64) -> i64 {
+    (clamp_volume(v) * 100.0 + 0.5).to_i64()
+}
+
+// Fullscreen video detection: video players always count; browsers count
+// when the page title shows a video site (YouTube fullscreen keeps
+// " - YouTube" in the window title). Games and other fullscreen apps do
+// not count, so the fullscreen guard still protects them.
+pub fn is_video_foreground(process: str, title: str) -> bool {
+    let proc = std.text.ascii_lower_str(process)
+    let players = ["vlc", "mpv", "mpc-hc", "mpc-be", "potplayer", "kmplayer",
+        "gom", "wmplayer", "movies", "media player", "plex", "kodi",
+        "mpc", "smplayer", "bsplayer", "5kplayer", "dvdfab"]
+    for name in players {
+        if proc.contains(name) {
+            return true
+        }
+    }
+    let browsers = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "waterfox", "librewolf"]
+    let is_browser = false
+    for name in browsers {
+        if proc.contains(name) {
+            is_browser = true
+        }
+    }
+    if !is_browser {
+        return false
+    }
+    let page = std.text.ascii_lower_str(title)
+    let sites = ["youtube", "vimeo", "netflix", "twitch", "prime video",
+        "disney+", "hulu", "dailymotion", "facebook watch", "bilibili"]
+    for site in sites {
+        if page.contains(site) {
+            return true
+        }
+    }
+    false
+}

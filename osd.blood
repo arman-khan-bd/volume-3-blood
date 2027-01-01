@@ -1,0 +1,187 @@
+namespace volume3
+
+// OSD decisions ported from cpp/src/ui/osd_window.cpp: per-theme base
+// size, effective accent colour and on-screen placement. The Windows
+// host paints these with GDI+; here render_osd_text draws the same
+// popup as text so every theme can be previewed and tested anywhere.
+
+pub struct OsdParams {
+    pub config: OsdConfig = OsdConfig {}
+    pub volume: f64 = 0.5
+    pub muted: bool = false
+    pub label: str = "Master Volume"
+    pub force_show: bool = false
+}
+
+pub fn theme_base_size(theme: i64) -> Rect {
+    match clamp_i64(theme, 0, 23) {
+        2 => Rect { width: 84, height: 240 }
+        5 => Rect { width: 276, height: 60 }
+        22 => Rect { width: 276, height: 60 }
+        3 => Rect { width: 296, height: 72 }
+        4 => Rect { width: 310, height: 88 }
+        9 => Rect { width: 148, height: 148 }
+        16 => Rect { width: 148, height: 148 }
+        10 => Rect { width: 332, height: 98 }
+        15 => Rect { width: 332, height: 98 }
+        19 => Rect { width: 332, height: 98 }
+        11 => Rect { width: 328, height: 102 }
+        12 => Rect { width: 280, height: 56 }
+        13 => Rect { width: 334, height: 96 }
+        17 => Rect { width: 334, height: 96 }
+        20 => Rect { width: 334, height: 96 }
+        18 => Rect { width: 220, height: 128 }
+        14 => Rect { width: 320, height: 88 }
+        21 => Rect { width: 320, height: 88 }
+        23 => Rect { width: 320, height: 88 }
+        _ => Rect { width: 320, height: 96 }
+    }
+}
+
+pub fn effective_accent_rgb(p: OsdParams) -> u64 {
+    if p.muted {
+        return 0xEF4444
+    }
+    match p.config.theme {
+        6 => 0x06B6D4
+        8 => 0xF59E0B
+        13 => 0xF43F5E
+        14 => 0xE11D48
+        16 => 0x22D3EE
+        17 => 0xEC4899
+        20 => 0x22C55E
+        23 => 0xFACC15
+        _ => p.config.accent_rgb
+    }
+}
+
+pub fn accent_hex(rgb: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    let shift: i64 = 20
+    loop {
+        if shift < 0 {
+            break
+        }
+        let nib = ((rgb >> shift.to_u64()) & 15).to_i64()
+        out.push(digits[nib.to_u64()..nib.to_u64() + 1])
+        shift -= 4
+    }
+    out
+}
+
+pub fn osd_placement(config: OsdConfig, screen: Rect, cursor_x: i64, cursor_y: i64, dpi_scale: f64) -> Rect {
+    let scale = if dpi_scale > 1.0 { dpi_scale } else { 1.0 }
+    let base = theme_base_size(config.theme)
+    let w = (base.width.to_f64() * scale + 0.5).to_i64()
+    let h = (base.height.to_f64() * scale + 0.5).to_i64()
+    let pad = (28.0 * scale).to_i64()
+    let tb_pad = (64.0 * scale).to_i64()
+    let right = screen.x + screen.width
+    let bottom = screen.y + screen.height
+    let px = screen.x + (screen.width - w) / 2
+    let py = screen.y + pad
+    match config.position {
+        OsdPosition.TopCenter => Rect { x: px, y: py, width: w, height: h }
+        OsdPosition.TopLeft => Rect { x: screen.x + pad, y: py, width: w, height: h }
+        OsdPosition.TopRight => Rect { x: right - w - pad, y: py, width: w, height: h }
+        OsdPosition.BottomCenter => Rect { x: px, y: bottom - h - tb_pad, width: w, height: h }
+        OsdPosition.BottomLeft => Rect { x: screen.x + pad, y: bottom - h - tb_pad, width: w, height: h }
+        OsdPosition.BottomRight => Rect { x: right - w - pad, y: bottom - h - tb_pad, width: w, height: h }
+        OsdPosition.Center => Rect { x: px, y: screen.y + (screen.height - h) / 2, width: w, height: h }
+        OsdPosition.NearCursor => Rect {
+            x: clamp_i64(cursor_x + 18, screen.x + 8, right - w - 8),
+            y: clamp_i64(cursor_y - h - 14, screen.y + 8, bottom - h - 8),
+            width: w,
+            height: h,
+        }
+    }
+}
+
+pub fn osd_should_show(p: OsdParams, fullscreen: bool) -> bool {
+    if p.force_show {
+        return true
+    }
+    if !p.config.enabled {
+        return false
+    }
+    if p.config.hide_in_fullscreen && fullscreen {
+        return false
+    }
+    true
+}
+
+fn bar(volume: f64, muted: bool, cells: i64, full: str, empty: str) -> str {
+    let filled = if muted { 0 } else { (clamp_volume(volume) * cells.to_f64() + 0.5).to_i64() }
+    let out = ""
+    let i: i64 = 0
+    loop {
+        if i >= cells {
+            break
+        }
+        if i < filled {
+            out.push(full)
+        } else {
+            out.push(empty)
+        }
+        i += 1
+    }
+    out
+}
+
+fn theme_glyphs(theme: i64) -> (str, str) {
+    match clamp_i64(theme, 0, 23) {
+        1 => ("=", "-")
+        2 => ("#", ".")
+        6 => (">", "-")
+        8 => ("*", ".")
+        11 => ("|", ".")
+        13 => (">", "_")
+        14 => ("o", ".")
+        20 => ("1", "0")
+        23 => ("#", "-")
+        _ => ("#", "-")
+    }
+}
+
+// Text preview of the popup: theme name, accent, target, percentage and
+// a bar in the theme's own glyphs. Vertical/orb themes render tall.
+pub fn render_osd_text(p: OsdParams) -> str {
+    let pct = volume_percent(p.volume)
+    let name = osd_theme_name(p.config.theme)
+    let accent = accent_hex(effective_accent_rgb(p))
+    let state = if p.muted { "MUTED" } else { "$pct%" }
+    let glyphs = theme_glyphs(p.config.theme)
+    let out = "+-- $name  $accent\n"
+    if p.config.show_target {
+        out.push("| ${p.label}\n")
+    }
+    if p.config.theme == 2 {
+        let level: i64 = 10
+        loop {
+            if level <= 0 {
+                break
+            }
+            let on = !p.muted && pct >= level * 10
+            out.push(if on { "|  ##\n" } else { "|  ..\n" })
+            level -= 1
+        }
+    } else if p.config.theme == 9 || p.config.theme == 16 || p.config.theme == 18 {
+        out.push("|    .-\"\"-.\n")
+        out.push("|   / $state \\\n")
+        out.push("|   \\      /\n")
+        out.push("|    '-..-'\n")
+        out.push("| ")
+        out.push(bar(p.volume, p.muted, 20, glyphs.0, glyphs.1))
+        out.push("\n")
+    } else {
+        out.push("| ")
+        out.push(bar(p.volume, p.muted, 28, glyphs.0, glyphs.1))
+        out.push("\n")
+    }
+    if p.config.show_percentage {
+        out.push("| $state\n")
+    }
+    out.push("+-- ${osd_position_name(p.config.position)}  ${p.config.duration_ms}ms\n")
+    out
+}

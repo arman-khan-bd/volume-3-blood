@@ -1,0 +1,305 @@
+namespace volume3
+
+// Volume 3 in Blood: mouse-wheel volume control over the taskbar /
+// screen edges, ported from github.com/arman-khan-bd/volume-3.
+// All decisions (zones, step, caps, guards, OSD) live in core/config/osd;
+// this file is the app shell: CLI commands + an interactive session that
+// drives the same on_wheel path the Windows mouse hook drives.
+
+pub fn version() -> str {
+    "Volume 3 (Blood) 0.3.1-blood.1"
+}
+
+fn help_text() -> str {
+    let out = version()
+    out.push("\nMouse wheel volume control for the taskbar and screen edges.\n\n")
+    out.push("Usage:\n")
+    out.push("  volume3                     tray app on Windows, interactive elsewhere\n")
+    out.push("  volume3 tray [config.ini]   Windows tray + settings app\n")
+    out.push("  volume3 run [config.ini]    interactive session with a config file\n")
+    out.push("  volume3 themes              list the 24 OSD themes\n")
+    out.push("  volume3 gallery [pct]       preview every OSD theme (default 65%)\n")
+    out.push("  volume3 osd <theme> <pct> [muted]\n")
+    out.push("  volume3 config              print the default volume3.ini\n")
+    out.push("  volume3 config show <file>  load and summarise a volume3.ini\n")
+    out.push("  volume3 config init <file>  write the default volume3.ini\n")
+    out.push("  volume3 simulate <x> <y> <up|down> <vol%> [hour] [panic] [fullscreen] [video]\n")
+    out.push("  volume3 version\n")
+    out
+}
+
+fn screen_default() -> Rect {
+    Rect { x: 0, y: 0, width: 1920, height: 1080 }
+}
+
+fn settings_summary(s: Settings) -> str {
+    let out = "start_at_login=${s.start_at_login}  disable_in_fullscreen=${s.disable_in_fullscreen}\n"
+    out.push("OSD: enabled=${s.osd.enabled} theme=${s.osd.theme} (${osd_theme_name(s.osd.theme)}) ")
+    out.push("position=${osd_position_name(s.osd.position)} duration=${s.osd.duration_ms}ms accent=${accent_hex(s.osd.accent_rgb)}\n")
+    out.push("Night quiet: enabled=${s.night_mode.enabled} ${s.night_mode.start_hour}:00-${s.night_mode.end_hour}:00 ")
+    out.push("max=${volume_percent(s.night_mode.max_volume)}%\n")
+    out.push("Zones: ${s.zones.len()}\n")
+    for z in s.zones {
+        out.push("  ${z.id} \"${z.name}\" edge=${edge_to_string(z.edge)} ")
+        out.push("rect=${z.rect.x},${z.rect.y} ${z.rect.width}x${z.rect.height} ")
+        out.push("enabled=${z.enabled} target=${target_kind_to_string(z.target_kind)}")
+        if !z.target_app.is_empty() {
+            out.push(" app=${z.target_app}")
+        }
+        out.push(" step=${z.step}% accel=${z.acceleration} invert=${z.invert} ")
+        out.push("middle_mute=${z.middle_click_mute} range=${volume_percent(z.min_volume)}-${volume_percent(z.max_volume)}%\n")
+    }
+    out
+}
+
+fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    if path.is_empty() {
+        return default_settings(screen_default(), 1.0)
+    }
+    let data = std.sys.Fs.read_text(path) ?? ""
+    if data.is_empty() {
+        return default_settings(screen_default(), 1.0)
+    }
+    parse_settings(data, screen_default(), 1.0)
+}
+
+fn save_settings(path: str, s: Settings) -> bool needs { std.sys.Fs } {
+    let ok = true
+    try {
+        std.sys.write_text(path, serialize_settings(s))?
+    } catch {
+        std.sys.IoError { .. } => ok = false
+    }
+    ok
+}
+
+fn arg_at(args: Vec<str>, i: u64) -> str {
+    args.get_cloned(i) ?? ""
+}
+
+fn parse_pct(s: str, fallback: f64) -> f64 {
+    let v = std.num.parse_f64(s) ?? fallback
+    clamp_volume(v / 100.0)
+}
+
+// Interactive session: the same state the tray app keeps (volume, mute,
+// panic stop, highlight, fullscreen guard) driven by typed commands.
+fn interactive(config_path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let settings = load_settings(config_path)
+    let volume: f64 = 0.50
+    let muted = false
+    let panic = false
+    let fullscreen = false
+    let hour: i64 = 14
+    let banner = version()
+    banner.push("\nScroll area: taskbar (bottom edge). Commands: up, down, mute, theme <0-23|next>,\n")
+    banner.push("step <1-25>, edge <bottom|top|left|right>, night <on|off>, panic, highlight,\n")
+    banner.push("fullscreen <on|off>, hour <0-23>, show, save [file], help, quit\n")
+    banner.push(render_osd_text(OsdParams { config: settings.osd, volume: volume, muted: muted }))
+    std.sys.Stdio.write_out(banner)?
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str() ?? ""
+    let reply = ""
+    for raw in input.lines() {
+        let parts = raw.trim().split(" ")
+        let cmd = arg_at(parts.clone(), 0)
+        let a1 = arg_at(parts, 1)
+        if cmd.is_empty() {
+            continue
+        }
+        if cmd == "quit" || cmd == "exit" {
+            reply.push("Bye.\n")
+            break
+        } else if cmd == "help" {
+            reply.push("up/down [times]  mute  theme <0-23|next>  step <1-25>\n")
+            reply.push("edge <bottom|top|left|right>  night <on|off>  panic  highlight\n")
+            reply.push("fullscreen <on|off>  hour <0-23>  show  save [file]  quit\n")
+        } else if cmd == "up" || cmd == "down" {
+            let times = clamp_i64(std.num.parse_i64(a1) ?? 1, 1, 50)
+            let zone = settings.zones.get_cloned(0) ?? ScrollZone {}
+            let cx = zone.rect.x + zone.rect.width / 2
+            let cy = zone.rect.y + zone.rect.height / 2
+            let n: i64 = 0
+            let last = ScrollResult { volume: volume }
+            loop {
+                if n >= times {
+                    break
+                }
+                last = on_wheel(settings, cx, cy, cmd == "up", volume, hour, 500, panic, fullscreen, false)
+                if last.outcome == ScrollOutcome.Changed {
+                    volume = last.volume
+                    muted = false
+                }
+                n += 1
+            }
+            if last.outcome == ScrollOutcome.PanicStopped {
+                reply.push("Emergency stop is ON (Ctrl+Alt+Shift+Esc) - hooks disengaged. Type 'panic' to resume.\n")
+            } else if last.outcome == ScrollOutcome.FullscreenGuard {
+                reply.push("Fullscreen guard: scrolling paused.\n")
+            } else if last.outcome == ScrollOutcome.NoZone {
+                reply.push("Cursor is not in an enabled scroll area.\n")
+            } else {
+                reply.push(render_osd_text(OsdParams { config: settings.osd, volume: volume, muted: muted, label: last.label }))
+            }
+        } else if cmd == "mute" {
+            muted = !muted
+            reply.push(render_osd_text(OsdParams { config: settings.osd, volume: volume, muted: muted }))
+        } else if cmd == "theme" {
+            if a1 == "next" {
+                settings.osd.theme = (settings.osd.theme + 1) % 24
+            } else {
+                settings.osd.theme = clamp_i64(std.num.parse_i64(a1) ?? settings.osd.theme, 0, 23)
+            }
+            reply.push(render_osd_text(OsdParams { config: settings.osd, volume: volume, muted: muted, force_show: true }))
+        } else if cmd == "step" {
+            let zone = settings.zones.get_cloned(0) ?? ScrollZone {}
+            zone.step = clamp_i64(std.num.parse_i64(a1) ?? zone.step, 1, 25)
+            let _old = settings.zones.replace(0, move zone) ?? ScrollZone {}
+            reply.push("Step set to ${a1}% per wheel notch.\n")
+        } else if cmd == "edge" {
+            let zone = settings.zones.get_cloned(0) ?? ScrollZone {}
+            zone.edge = edge_from_string(a1)
+            zone.rect = align_rect_to_edge(zone.edge, zone.rect.width, zone.rect.height, screen_default())
+            let edge_name = edge_to_string(zone.edge)
+            let _old = settings.zones.replace(0, move zone) ?? ScrollZone {}
+            reply.push("Scroll area moved to the ${edge_name} edge.\n")
+        } else if cmd == "night" {
+            settings.night_mode.enabled = a1 == "on"
+            reply.push("Night quiet mode ${a1} (cap ${volume_percent(settings.night_mode.max_volume)}% ${settings.night_mode.start_hour}:00-${settings.night_mode.end_hour}:00).\n")
+        } else if cmd == "panic" {
+            panic = !panic
+            reply.push(if panic { "Emergency stop ON - mouse hooks disengaged.\n" } else { "Mouse hooks resumed.\n" })
+        } else if cmd == "highlight" {
+            let zone = settings.zones.get_cloned(0) ?? ScrollZone {}
+            zone.show_highlight = !zone.show_highlight
+            let shown = zone.show_highlight
+            let _old = settings.zones.replace(0, move zone) ?? ScrollZone {}
+            reply.push("Area highlight (Ctrl+Alt+V): ${shown}\n")
+        } else if cmd == "fullscreen" {
+            fullscreen = a1 == "on"
+            reply.push("Fullscreen foreground: ${fullscreen}\n")
+        } else if cmd == "hour" {
+            hour = clamp_i64(std.num.parse_i64(a1) ?? hour, 0, 23)
+            reply.push("Clock set to ${hour}:00 (night active: ${settings.night_mode.is_active_at_hour(hour)}).\n")
+        } else if cmd == "show" {
+            reply.push(settings_summary(settings))
+            reply.push("volume=${volume_percent(volume)}% muted=${muted} panic=${panic}\n")
+        } else if cmd == "save" {
+            let path = if a1.is_empty() { "volume3.ini" } else { a1.clone() }
+            let saved = save_settings(path.clone(), settings)
+            reply.push(if saved { "Saved $path\n" } else { "Could not save $path\n" })
+        } else {
+            reply.push("Unknown command '$cmd' - type 'help'.\n")
+        }
+    }
+    reply
+}
+
+pub fn run_app(args: Vec<str>) -> str needs { WinHost, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = arg_at(args.clone(), 0)
+    if cmd == "--minimized" {
+        return run_tray(arg_at(args, 1), false)
+    }
+    if cmd == "tray" || cmd == "windows" || cmd == "settings" {
+        return run_tray(arg_at(args, 1), true)
+    }
+    if cmd.is_empty() {
+        let tray_result = run_tray("", true)
+        if tray_result.is_empty() {
+            return ""
+        }
+        return interactive("")?
+    }
+    if cmd == "run" {
+        return interactive(arg_at(args, 1))?
+    }
+    if cmd == "version" || cmd == "--version" {
+        let out = version()
+        out.push("\n")
+        return out
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return help_text()
+    }
+    if cmd == "themes" {
+        let out = "24 OSD themes:\n"
+        let i: i64 = 0
+        loop {
+            if i >= osd_theme_count() {
+                break
+            }
+            let size = theme_base_size(i)
+            out.push("  $i  ${osd_theme_name(i)}  (${size.width}x${size.height})\n")
+            i += 1
+        }
+        return out
+    }
+    if cmd == "gallery" {
+        let vol = parse_pct(arg_at(args, 1), 65.0)
+        let out = ""
+        let i: i64 = 0
+        loop {
+            if i >= osd_theme_count() {
+                break
+            }
+            out.push(render_osd_text(OsdParams { config: OsdConfig { theme: i }, volume: vol, force_show: true }))
+            i += 1
+        }
+        return out
+    }
+    if cmd == "osd" {
+        let theme = clamp_i64(std.num.parse_i64(arg_at(args.clone(), 1)) ?? 0, 0, 23)
+        let vol = parse_pct(arg_at(args.clone(), 2), 50.0)
+        let muted = arg_at(args, 3) == "muted"
+        return render_osd_text(OsdParams { config: OsdConfig { theme: theme }, volume: vol, muted: muted, force_show: true })
+    }
+    if cmd == "config" {
+        let sub = arg_at(args.clone(), 1)
+        if sub == "show" {
+            return settings_summary(load_settings(arg_at(args, 2)))
+        }
+        if sub == "init" {
+            let path = arg_at(args, 2)
+            if path.is_empty() {
+                return "Usage: volume3 config init <file>\n"
+            }
+            let saved = save_settings(path.clone(), default_settings(screen_default(), 1.0))
+            return if saved { "Wrote default config to $path\n" } else { "Could not write $path\n" }
+        }
+        return serialize_settings(default_settings(screen_default(), 1.0))
+    }
+    if cmd == "simulate" {
+        let x = std.num.parse_i64(arg_at(args.clone(), 1)) ?? 960
+        let y = std.num.parse_i64(arg_at(args.clone(), 2)) ?? 1060
+        let up = arg_at(args.clone(), 3) != "down"
+        let vol = parse_pct(arg_at(args.clone(), 4), 50.0)
+        let hour = clamp_i64(std.num.parse_i64(arg_at(args.clone(), 5)) ?? 14, 0, 23)
+        let flags = arg_at(args.clone(), 6)
+        flags.push(" ")
+        flags.push(arg_at(args.clone(), 7))
+        flags.push(" ")
+        flags.push(arg_at(args, 8))
+        let settings = default_settings(screen_default(), 1.0)
+        let r = on_wheel(settings, x, y, up, vol, hour, 500, flags.contains("panic"), flags.contains("fullscreen"), flags.contains("video"))
+        let out = "outcome=${r.outcome} zone=${r.zone_index} volume=${volume_percent(r.volume)}% label=${r.label}\n"
+        if r.outcome == ScrollOutcome.Changed {
+            let params = OsdParams { config: settings.osd, volume: r.volume, label: r.label }
+            if osd_should_show(params, flags.contains("fullscreen") && !flags.contains("video")) {
+                let placed = osd_placement(settings.osd, screen_default(), x, y, 1.0)
+                out.push("osd at ${placed.x},${placed.y} ${placed.width}x${placed.height}\n")
+                out.push(render_osd_text(params))
+            }
+        }
+        return out
+    }
+    let out = "Unknown command '$cmd'.\n\n"
+    out.push(help_text())
+    out
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, WinHost } {
+        let args = std.os.args()
+        let text = run_app(args)?
+        std.sys.Stdio.write_out(text)?
+    }
+}

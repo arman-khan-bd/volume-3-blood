@@ -1,0 +1,322 @@
+namespace volume3
+
+// Windows tray app: Blood polls events from the C host shim
+// (windows/host.c: mouse hook, tray, hotkeys, WASAPI, OSD window) and
+// makes every decision with the same core logic as the CLI. On
+// non-Windows builds the shim is a stub, host_start() returns 0 and the
+// app falls back to the interactive session.
+
+pub extern service WinHost {
+    fn host_start() -> i64 = "v3_host_start"
+    fn host_stop() = "v3_host_stop"
+    fn poll_event(mut out: [i64]) -> i64 = "v3_poll_event"
+    fn clear_zones() = "v3_clear_zones"
+    fn set_zone(i: i64, x: i64, y: i64, w: i64, h: i64, enabled: i64, middle_mute: i64) = "v3_set_zone"
+    fn set_guard(panic: i64, disable_fullscreen: i64, allow_video: i64) = "v3_set_guard"
+    fn set_highlight(on: i64) = "v3_set_highlight"
+    fn is_fullscreen() -> i64 = "v3_is_fullscreen"
+    fn foreground_info(mut out: [u8]) -> i64 = "v3_foreground_info"
+    fn screen(mut out: [i64]) -> i64 = "v3_screen"
+    fn local_hour() -> i64 = "v3_local_hour"
+    fn now_ms() -> i64 = "v3_now_ms"
+    fn sleep_ms(ms: i64) = "v3_sleep_ms"
+    fn get_volume(kind: i64, app: [u8]) -> f64 = "v3_get_volume"
+    fn set_volume(kind: i64, app: [u8], vol: f64) -> i64 = "v3_set_volume"
+    fn get_muted(kind: i64, app: [u8]) -> i64 = "v3_get_muted"
+    fn set_muted(kind: i64, app: [u8], muted: i64) -> i64 = "v3_set_muted"
+    fn show_osd(x: i64, y: i64, w: i64, h: i64, pct: i64, muted: i64, theme: i64, accent: i64, duration_ms: i64, label: [u8]) = "v3_show_osd"
+    fn hide_osd() = "v3_hide_osd"
+    fn tray_tooltip(text: [u8]) = "v3_tray_tooltip"
+    fn set_autostart(on: i64) -> i64 = "v3_set_autostart"
+    fn is_autostart() -> i64 = "v3_is_autostart"
+    fn open_path(path: [u8]) -> i64 = "v3_open_path"
+    fn config_path(mut out: [u8]) -> i64 = "v3_config_path"
+    fn open_settings() = "v3_open_settings"
+}
+
+// Event types from the shim (keep in sync with windows/host.c).
+pub fn ev_wheel() -> i64 { 1 }
+pub fn ev_middle() -> i64 { 2 }
+pub fn ev_hotkey_highlight() -> i64 { 3 }
+pub fn ev_hotkey_panic() -> i64 { 4 }
+pub fn ev_tray_settings() -> i64 { 5 }
+pub fn ev_tray_highlight() -> i64 { 6 }
+pub fn ev_tray_test_osd() -> i64 { 7 }
+pub fn ev_tray_panic() -> i64 { 8 }
+pub fn ev_tray_quit() -> i64 { 9 }
+pub fn ev_tray_toggle_zones() -> i64 { 10 }
+pub fn ev_settings_saved() -> i64 { 11 }
+
+fn target_kind_code(k: TargetKind) -> i64 {
+    match k {
+        TargetKind.Master => 0
+        TargetKind.Mic => 1
+        TargetKind.App => 2
+        TargetKind.AppUnderCursor => 3
+    }
+}
+
+fn bool_code(b: bool) -> i64 {
+    if b { 1 } else { 0 }
+}
+
+fn push_zones(settings: Settings) needs { WinHost } {
+    WinHost.clear_zones()
+    let i: i64 = 0
+    for z in settings.zones {
+        WinHost.set_zone(i, z.rect.x, z.rect.y, z.rect.width, z.rect.height,
+            bool_code(z.enabled), bool_code(z.middle_click_mute))
+        i += 1
+    }
+    let any_highlight = false
+    for z in settings.zones {
+        if z.show_highlight {
+            any_highlight = true
+        }
+    }
+    WinHost.set_highlight(bool_code(any_highlight))
+}
+
+// Zones saved on another screen size (e.g. default 1920x1080 on a
+// 1366x768 laptop) would sit off-screen and scrolling would never
+// match. Realign every zone to its edge on the real screen.
+fn realign_zones(mut settings: Settings, screen: Rect) {
+    let updated: Vec<ScrollZone> = []
+    for z in settings.zones {
+        let owned = z.clone()
+        if owned.rect.width > screen.width {
+            owned.rect.width = screen.width
+        }
+        if owned.rect.height > screen.height {
+            owned.rect.height = screen.height
+        }
+        if owned.rect.width < 16 {
+            owned.rect.width = 16
+        }
+        if owned.rect.height < 16 {
+            owned.rect.height = 16
+        }
+        match owned.edge {
+            ScreenEdge.Top => {
+                owned.rect.x = screen.x + (screen.width - owned.rect.width) / 2
+                owned.rect.y = screen.y
+            }
+            ScreenEdge.Left => {
+                owned.rect.x = screen.x
+                owned.rect.y = screen.y + (screen.height - owned.rect.height) / 2
+            }
+            ScreenEdge.Right => {
+                owned.rect.x = screen.x + screen.width - owned.rect.width
+                owned.rect.y = screen.y + (screen.height - owned.rect.height) / 2
+            }
+            ScreenEdge.Bottom => {
+                owned.rect.x = screen.x + (screen.width - owned.rect.width) / 2
+                owned.rect.y = screen.y + screen.height - owned.rect.height
+            }
+        }
+        updated.push(move owned)
+    }
+    settings.zones = move updated
+}
+
+fn fullscreen_video_active(settings: Settings) -> bool needs { WinHost } {
+    if !settings.allow_fullscreen_video || WinHost.is_fullscreen() == 0 {
+        return false
+    }
+    let filler: Vec<u8> = Vec.filled(1024, 0)
+    let len = WinHost.foreground_info(mut filler.items.slice_mut(0, 1024))
+    if len <= 0 {
+        return false
+    }
+    let info = std.text.from_utf8(filler.slice(0, len.to_u64())) ?? ""
+    let parts = info.split("\n")
+    is_video_foreground(arg_at(parts.clone(), 0), arg_at(parts, 1))
+}
+
+fn show_osd_for(settings: Settings, screen: Rect, dpi: f64, volume: f64, muted: bool, label: str, cx: i64, cy: i64, force: bool) needs { WinHost } {
+    let params = OsdParams { config: settings.osd, volume: volume, muted: muted, label: label.clone(), force_show: force }
+    if !osd_should_show(params, WinHost.is_fullscreen() != 0 && !fullscreen_video_active(settings)) {
+        return
+    }
+    let placed = osd_placement(settings.osd, screen, cx, cy, dpi)
+    WinHost.show_osd(placed.x, placed.y, placed.width, placed.height,
+        volume_percent(volume), bool_code(muted), settings.osd.theme,
+        effective_accent_rgb(params).to_i64(), settings.osd.duration_ms,
+        std.bytes.of_str(label).view_of())
+}
+
+fn update_tooltip(volume: f64, muted: bool, panic: bool) needs { WinHost } {
+    let text = if panic {
+        "Volume 3 - Emergency stop ON"
+    } else if muted {
+        "Volume 3 - Muted (${volume_percent(volume)}%)"
+    } else {
+        "Volume 3 - ${volume_percent(volume)}%"
+    }
+    WinHost.tray_tooltip(std.bytes.of_str(text).view_of())
+}
+
+// Returns "" when the tray app ran (or another copy already runs), or a
+// message when the Windows host is unavailable on this platform.
+pub fn run_tray(config_arg: str, show_settings: bool) -> str needs { WinHost, std.sys.Fs } {
+    let started = WinHost.host_start()
+    if started < 0 {
+        return ""
+    }
+    if started == 0 {
+        return "Windows host unavailable on this platform.\n"
+    }
+    let screen_buf: Vec<i64> = [0, 0, 1920, 1080, 1000]
+    let _screen_ok = WinHost.screen(mut screen_buf.items.slice_mut(0, 5))
+    let screen = Rect { x: screen_buf[0], y: screen_buf[1], width: screen_buf[2], height: screen_buf[3] }
+    let dpi = screen_buf[4].to_f64() / 1000.0
+
+    let config_path = config_arg.clone()
+    if config_path.is_empty() {
+        let filler: Vec<u8> = Vec.filled(512, 0)
+        let len = WinHost.config_path(mut filler.items.slice_mut(0, 512))
+        if len > 0 {
+            config_path = std.text.from_utf8(filler.slice(0, len.to_u64())) ?? ""
+        }
+    }
+    let settings = load_settings(config_path.clone())
+    realign_zones(mut settings, screen)
+    if !config_path.is_empty() {
+        let _saved = save_settings(config_path.clone(), settings)
+    }
+    if settings.start_at_login && WinHost.is_autostart() == 0 {
+        let _auto = WinHost.set_autostart(1)
+    }
+    push_zones(settings)
+    WinHost.set_guard(0, bool_code(settings.disable_in_fullscreen), bool_code(settings.allow_fullscreen_video))
+
+    let volume = WinHost.get_volume(0, std.bytes.of_str("").view_of())
+    if volume < 0.0 {
+        volume = 0.5
+    }
+    let muted = WinHost.get_muted(0, std.bytes.of_str("").view_of()) != 0
+    let panic = false
+    let last_wheel_ms: i64 = 0
+    update_tooltip(volume, muted, panic)
+    show_osd_for(settings, screen, dpi, volume, muted, "Master Volume", 0, 0, true)
+    if show_settings {
+        WinHost.open_settings()
+    }
+
+    let event: Vec<i64> = [0, 0, 0, 0, 0]
+    let quit = false
+    loop {
+        if quit {
+            break
+        }
+        if WinHost.poll_event(mut event.items.slice_mut(0, 5)) == 0 {
+            WinHost.sleep_ms(8)
+            continue
+        }
+        let kind = event[0]
+        let x = event[1]
+        let y = event[2]
+        let data = event[3]
+        let ts = event[4]
+        if kind == ev_wheel() {
+            let zone_idx = hit_test(settings.zones, x, y)
+            if zone_idx >= 0 {
+                let zone = settings.zones.get_cloned(zone_idx.to_u64()) ?? ScrollZone {}
+                let code = target_kind_code(zone.target_kind)
+                let app = std.bytes.of_str(zone.target_app)
+                let current = WinHost.get_volume(code, app.view_of())
+                if current >= 0.0 {
+                    let delta_ms = if last_wheel_ms == 0 { 500 } else { ts - last_wheel_ms }
+                    let result = on_wheel(settings, x, y, data > 0, current,
+                        WinHost.local_hour(), delta_ms.to_u64(), panic,
+                        WinHost.is_fullscreen() != 0, fullscreen_video_active(settings))
+                    if result.outcome == ScrollOutcome.Changed {
+                        let _set = WinHost.set_volume(code, app.view_of(), result.volume)
+                        if WinHost.get_muted(code, app.view_of()) != 0 {
+                            let _unmute = WinHost.set_muted(code, app.view_of(), 0)
+                        }
+                        volume = result.volume
+                        muted = false
+                        show_osd_for(settings, screen, dpi, volume, muted, result.label, x, y, false)
+                        update_tooltip(volume, muted, panic)
+                    }
+                }
+            }
+            last_wheel_ms = ts
+        } else if kind == ev_middle() {
+            let zone_idx = hit_test(settings.zones, x, y)
+            if zone_idx >= 0 {
+                let zone = settings.zones.get_cloned(zone_idx.to_u64()) ?? ScrollZone {}
+                if zone.middle_click_mute {
+                    let code = target_kind_code(zone.target_kind)
+                    let app = std.bytes.of_str(zone.target_app)
+                    let now_muted = WinHost.get_muted(code, app.view_of()) == 0
+                    let _set = WinHost.set_muted(code, app.view_of(), bool_code(now_muted))
+                    let current = WinHost.get_volume(code, app.view_of())
+                    if current >= 0.0 {
+                        volume = current
+                    }
+                    muted = now_muted
+                    show_osd_for(settings, screen, dpi, volume, muted, target_label(zone), x, y, false)
+                    update_tooltip(volume, muted, panic)
+                }
+            }
+        } else if kind == ev_hotkey_highlight() || kind == ev_tray_highlight() {
+            let next = false
+            let first = settings.zones.get_cloned(0) ?? ScrollZone {}
+            next = !first.show_highlight
+            let updated: Vec<ScrollZone> = []
+            for z in settings.zones {
+                let owned = z.clone()
+                owned.show_highlight = next
+                updated.push(move owned)
+            }
+            settings.zones = move updated
+            push_zones(settings)
+            if !config_path.is_empty() {
+                let _saved = save_settings(config_path.clone(), settings)
+            }
+        } else if kind == ev_hotkey_panic() || kind == ev_tray_panic() {
+            panic = !panic
+            WinHost.set_guard(bool_code(panic), bool_code(settings.disable_in_fullscreen), bool_code(settings.allow_fullscreen_video))
+            if panic {
+                WinHost.hide_osd()
+            }
+            update_tooltip(volume, muted, panic)
+        } else if kind == ev_tray_test_osd() {
+            show_osd_for(settings, screen, dpi, volume, muted, "Master Volume", 0, 0, true)
+        } else if kind == ev_tray_settings() {
+            WinHost.open_settings()
+        } else if kind == ev_settings_saved() {
+            settings = load_settings(config_path.clone())
+            realign_zones(mut settings, screen)
+            push_zones(settings)
+            WinHost.set_guard(bool_code(panic), bool_code(settings.disable_in_fullscreen), bool_code(settings.allow_fullscreen_video))
+        } else if kind == ev_tray_toggle_zones() {
+            let any_on = false
+            for z in settings.zones {
+                if z.enabled {
+                    any_on = true
+                }
+            }
+            let updated: Vec<ScrollZone> = []
+            for z in settings.zones {
+                let owned = z.clone()
+                owned.enabled = !any_on
+                updated.push(move owned)
+            }
+            settings.zones = move updated
+            push_zones(settings)
+            if !config_path.is_empty() {
+                let _saved = save_settings(config_path.clone(), settings)
+            }
+        } else if kind == ev_tray_quit() {
+            quit = true
+        }
+    }
+    if !config_path.is_empty() {
+        let _saved = save_settings(config_path, settings)
+    }
+    WinHost.host_stop()
+    ""
+}

@@ -1,0 +1,25 @@
+Package {
+    name: "volume3"
+    version: "0.3.1"
+    entry: "volume3.main"
+    windows: Windows {
+        product: "Volume 3"
+        description: "Mouse wheel volume control for the taskbar and screen edges"
+        company: "Volume 3"
+    }
+    ffi: Ffi {
+        symbols: [
+            "v3_host_start", "v3_host_stop", "v3_poll_event", "v3_clear_zones",
+            "v3_set_zone", "v3_set_guard", "v3_set_highlight", "v3_is_fullscreen", "v3_foreground_info",
+            "v3_screen", "v3_local_hour", "v3_now_ms", "v3_sleep_ms",
+            "v3_get_volume", "v3_set_volume", "v3_get_muted", "v3_set_muted",
+            "v3_show_osd", "v3_hide_osd", "v3_tray_tooltip", "v3_set_autostart",
+            "v3_is_autostart", "v3_open_path", "v3_config_path", "v3_open_settings"
+        ]
+        common: Link { c_sources: ["windows/host.c"] }
+        windows: Link {
+            libs: ["user32", "shell32", "ole32", "uuid", "gdi32", "advapi32", "comctl32", "comdlg32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}
